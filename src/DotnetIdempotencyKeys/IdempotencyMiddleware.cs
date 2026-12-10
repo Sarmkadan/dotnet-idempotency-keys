@@ -1,0 +1,180 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace DotnetIdempotencyKeys;
+
+/// <summary>
+/// Implements Stripe-style <c>Idempotency-Key</c> semantics for endpoints carrying <see cref="IIdempotencyMetadata"/>.
+/// </summary>
+public sealed partial class IdempotencyMiddleware
+{
+    private readonly RequestDelegate _next;
+    private readonly IIdempotencyStore _store;
+    private readonly IdempotencyOptions _options;
+    private readonly TimeProvider _time;
+    private readonly ILogger<IdempotencyMiddleware> _logger;
+
+    /// <summary>Creates the middleware.</summary>
+    /// <param name="next">The next delegate.</param>
+    /// <param name="store">The key store.</param>
+    /// <param name="options">The options.</param>
+    /// <param name="time">The clock.</param>
+    /// <param name="logger">The logger.</param>
+    public IdempotencyMiddleware(
+        RequestDelegate next,
+        IIdempotencyStore store,
+        IOptions<IdempotencyOptions> options,
+        TimeProvider time,
+        ILogger<IdempotencyMiddleware> logger)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _next = next;
+        _store = store;
+        _options = options.Value;
+        _options.Validate();
+        _time = time;
+        _logger = logger;
+    }
+
+    /// <summary>Processes a request.</summary>
+    /// <param name="context">The HTTP context.</param>
+    public async Task InvokeAsync(HttpContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var metadata = context.GetEndpoint()?.Metadata.GetMetadata<IIdempotencyMetadata>();
+        if (metadata is null || !_options.Methods.Contains(context.Request.Method))
+        {
+            await _next(context);
+            return;
+        }
+
+        var values = context.Request.Headers[_options.HeaderName];
+        if (values.Count == 0 || string.IsNullOrEmpty(values[0]))
+        {
+            if (metadata.RequireKey ?? _options.RequireKey)
+            {
+                await WriteProblemAsync(context, StatusCodes.Status400BadRequest, "Missing idempotency key",
+                    $"The '{_options.HeaderName}' header is required for this endpoint.");
+                return;
+            }
+
+            await _next(context);
+            return;
+        }
+
+        if (values.Count > 1)
+        {
+            await WriteProblemAsync(context, StatusCodes.Status400BadRequest, "Invalid idempotency key",
+                $"Exactly one '{_options.HeaderName}' header value is allowed.");
+            return;
+        }
+
+        var key = values[0]!;
+        if (key.Length > _options.MaxKeyLength)
+        {
+            await WriteProblemAsync(context, StatusCodes.Status400BadRequest, "Invalid idempotency key",
+                $"The idempotency key must be at most {_options.MaxKeyLength} characters.");
+            return;
+        }
+
+        var fingerprint = await RequestFingerprint.ComputeAsync(context.Request, context.RequestAborted);
+        var begin = await _store.TryBeginAsync(key, fingerprint, _time.GetUtcNow(), _options.InFlightTimeout, context.RequestAborted);
+        switch (begin.Outcome)
+        {
+            case BeginOutcome.FingerprintMismatch:
+                LogMismatch(_logger, key);
+                await WriteProblemAsync(context, StatusCodes.Status422UnprocessableEntity, "Idempotency key reused",
+                    "This idempotency key was already used with a different request payload.");
+                return;
+            case BeginOutcome.InProgress:
+                context.Response.Headers.RetryAfter = "1";
+                await WriteProblemAsync(context, StatusCodes.Status409Conflict, "Request in progress",
+                    "A request with this idempotency key is still being processed.");
+                return;
+            case BeginOutcome.Completed:
+                LogReplay(_logger, key);
+                await ReplayAsync(context, begin.Existing!.Response!);
+                return;
+            default:
+                await ExecuteAsync(context, key);
+                return;
+        }
+    }
+
+    private async Task ExecuteAsync(HttpContext context, string key)
+    {
+        var originalBody = context.Response.Body;
+        using var capture = new CaptureStream(originalBody, _options.MaxResponseBodyBytes);
+        context.Response.Body = capture;
+        try
+        {
+            await _next(context);
+        }
+        catch
+        {
+            await _store.ReleaseAsync(key, CancellationToken.None);
+            throw;
+        }
+        finally
+        {
+            context.Response.Body = originalBody;
+        }
+
+        var status = context.Response.StatusCode;
+        if (capture.Overflowed || (status >= 500 && !_options.CacheServerErrors) || context.RequestAborted.IsCancellationRequested)
+        {
+            await _store.ReleaseAsync(key, CancellationToken.None);
+            return;
+        }
+
+        var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (var header in context.Response.Headers)
+        {
+            if (_options.ReplayHeaders.Contains(header.Key))
+            {
+                headers[header.Key] = header.Value.Where(v => v is not null).Select(v => v!).ToArray();
+            }
+        }
+
+        var response = new CachedResponse(status, headers, capture.Captured);
+        await _store.CompleteAsync(key, response, _time.GetUtcNow() + _options.Ttl, CancellationToken.None);
+    }
+
+    private async Task ReplayAsync(HttpContext context, CachedResponse cached)
+    {
+        context.Response.StatusCode = cached.StatusCode;
+        foreach (var (name, value) in cached.Headers)
+        {
+            context.Response.Headers[name] = value;
+        }
+
+        context.Response.Headers[_options.ReplayedHeaderName] = "true";
+        context.Response.ContentLength = cached.Body.Length;
+        if (cached.Body.Length > 0)
+        {
+            await context.Response.Body.WriteAsync(cached.Body, context.RequestAborted);
+        }
+    }
+
+    private static async Task WriteProblemAsync(HttpContext context, int status, string title, string detail)
+    {
+        context.Response.StatusCode = status;
+        context.Response.ContentType = "application/problem+json";
+        var payload = new Dictionary<string, object>
+        {
+            ["type"] = $"https://httpstatuses.io/{status}",
+            ["title"] = title,
+            ["status"] = status,
+            ["detail"] = detail,
+        };
+        await JsonSerializer.SerializeAsync(context.Response.Body, payload, cancellationToken: context.RequestAborted);
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Idempotency key {Key} reused with a different payload")]
+    private static partial void LogMismatch(ILogger logger, string key);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Replaying cached response for idempotency key {Key}")]
+    private static partial void LogReplay(ILogger logger, string key);
+}

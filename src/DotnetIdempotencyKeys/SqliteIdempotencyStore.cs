@@ -1,0 +1,215 @@
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+
+namespace DotnetIdempotencyKeys;
+
+/// <summary>
+/// <see cref="IIdempotencyStore"/> backed by SQLite through ADO.NET. The schema is created on first use.
+/// </summary>
+public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
+{
+    private readonly string _connectionString;
+    private readonly string _table;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SqliteConnection? _keepAlive;
+    private bool _initialized;
+
+    /// <summary>Creates a store for the given connection string.</summary>
+    /// <param name="connectionString">A Microsoft.Data.Sqlite connection string.</param>
+    /// <param name="tableName">Table name; letters, digits and underscores only.</param>
+    public SqliteIdempotencyStore(string connectionString, string tableName = "idempotency_keys")
+    {
+        ArgumentException.ThrowIfNullOrEmpty(connectionString);
+        if (string.IsNullOrEmpty(tableName) || !tableName.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))
+        {
+            throw new ArgumentException("Table name may contain only ASCII letters, digits and underscores.", nameof(tableName));
+        }
+
+        _connectionString = connectionString;
+        _table = tableName;
+
+        var builder = new SqliteConnectionStringBuilder(connectionString);
+        if (builder.Mode == SqliteOpenMode.Memory
+            || string.Equals(builder.DataSource, ":memory:", StringComparison.Ordinal)
+            || builder.DataSource.Contains("mode=memory", StringComparison.OrdinalIgnoreCase))
+        {
+            // An in-memory database lives only as long as its connection, so one shared connection is used.
+            _keepAlive = new SqliteConnection(connectionString);
+            _keepAlive.Open();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<BeginResult> TryBeginAsync(string key, string fingerprint, DateTimeOffset now, TimeSpan lockTimeout, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        ArgumentException.ThrowIfNullOrEmpty(fingerprint);
+        return await WithConnectionAsync(async conn =>
+        {
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken);
+            await using var insert = conn.CreateCommand();
+            insert.Transaction = tx;
+            insert.CommandText = $"""
+                INSERT INTO {_table} (key, fingerprint, status, created_at, expires_at, status_code, headers, body)
+                VALUES ($key, $fp, 0, $now, $exp, NULL, NULL, NULL)
+                ON CONFLICT(key) DO UPDATE SET
+                    fingerprint = excluded.fingerprint, status = 0, created_at = excluded.created_at,
+                    expires_at = excluded.expires_at, status_code = NULL, headers = NULL, body = NULL
+                WHERE {_table}.expires_at <= $now
+                """;
+            insert.Parameters.AddWithValue("$key", key);
+            insert.Parameters.AddWithValue("$fp", fingerprint);
+            insert.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+            insert.Parameters.AddWithValue("$exp", (now + lockTimeout).ToUnixTimeMilliseconds());
+            var changed = await insert.ExecuteNonQueryAsync(cancellationToken);
+            if (changed > 0)
+            {
+                await tx.CommitAsync(cancellationToken);
+                return new BeginResult(BeginOutcome.Started, null);
+            }
+
+            var existing = await ReadAsync(conn, tx, key, cancellationToken)
+                ?? throw new InvalidOperationException($"Idempotency record '{key}' vanished during claim.");
+            await tx.CommitAsync(cancellationToken);
+            return StoreLogic.Classify(existing, fingerprint);
+        }, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task CompleteAsync(string key, CachedResponse response, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        return WithConnectionAsync(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                UPDATE {_table} SET status = 1, expires_at = $exp, status_code = $code, headers = $headers, body = $body
+                WHERE key = $key AND status = 0
+                """;
+            cmd.Parameters.AddWithValue("$key", key);
+            cmd.Parameters.AddWithValue("$exp", expiresAt.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("$code", response.StatusCode);
+            cmd.Parameters.AddWithValue("$headers", JsonSerializer.Serialize(response.Headers));
+            cmd.Parameters.Add("$body", SqliteType.Blob).Value = response.Body;
+            return await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task ReleaseAsync(string key, CancellationToken cancellationToken = default)
+    {
+        return WithConnectionAsync(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"DELETE FROM {_table} WHERE key = $key AND status = 0";
+            cmd.Parameters.AddWithValue("$key", key);
+            return await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task<IdempotencyRecord?> GetAsync(string key, CancellationToken cancellationToken = default)
+    {
+        return WithConnectionAsync(conn => ReadAsync(conn, null, key, cancellationToken), cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task<int> RemoveExpiredAsync(DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        return WithConnectionAsync(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"DELETE FROM {_table} WHERE expires_at <= $now";
+            cmd.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+            return await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _keepAlive?.Dispose();
+        _gate.Dispose();
+    }
+
+    private async Task<T> WithConnectionAsync<T>(Func<SqliteConnection, Task<T>> action, CancellationToken cancellationToken)
+    {
+        // Serialising access within the process avoids SQLITE_BUSY churn; atomicity across processes
+        // comes from the single-statement conditional upsert inside a transaction.
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            SqliteConnection? owned = null;
+            var conn = _keepAlive;
+            if (conn is null)
+            {
+                owned = new SqliteConnection(_connectionString);
+                await owned.OpenAsync(cancellationToken);
+                conn = owned;
+            }
+
+            await using var ownedScope = owned;
+            if (!_initialized)
+            {
+                await EnsureSchemaAsync(conn, cancellationToken);
+                _initialized = true;
+            }
+
+            return await action(conn);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task EnsureSchemaAsync(SqliteConnection conn, CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            CREATE TABLE IF NOT EXISTS {_table} (
+                key TEXT NOT NULL PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                status INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                status_code INTEGER NULL,
+                headers TEXT NULL,
+                body BLOB NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_{_table}_expires_at ON {_table} (expires_at);
+            """;
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private async Task<IdempotencyRecord?> ReadAsync(SqliteConnection conn, SqliteTransaction? tx, string key, CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"SELECT fingerprint, status, created_at, expires_at, status_code, headers, body FROM {_table} WHERE key = $key";
+        cmd.Parameters.AddWithValue("$key", key);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        var status = (IdempotencyStatus)reader.GetInt32(1);
+        CachedResponse? response = null;
+        if (status == IdempotencyStatus.Completed)
+        {
+            var headers = JsonSerializer.Deserialize<Dictionary<string, string[]>>(reader.GetString(5))
+                ?? new Dictionary<string, string[]>();
+            var body = reader.IsDBNull(6) ? [] : (byte[])reader.GetValue(6);
+            response = new CachedResponse(reader.GetInt32(4), headers, body);
+        }
+
+        return new IdempotencyRecord(
+            key,
+            reader.GetString(0),
+            status,
+            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
+            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3)),
+            response);
+    }
+}
