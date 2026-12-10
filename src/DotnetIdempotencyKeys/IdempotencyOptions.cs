@@ -35,6 +35,20 @@ public sealed class IdempotencyOptions
     /// <summary>Gets or sets whether 5xx responses are cached. By default they release the key.</summary>
     public bool CacheServerErrors { get; set; }
 
+    /// <summary>
+    /// Gets or sets how the request body is fingerprinted. The default <see cref="FingerprintMode.Raw"/> treats any
+    /// byte difference as a different request. Changing this value makes retries of keys recorded under the previous
+    /// mode fail with 422, so change it only when no in-flight keys are expected to be retried.
+    /// </summary>
+    public FingerprintMode FingerprintMode { get; set; } = FingerprintMode.Raw;
+
+    /// <summary>
+    /// Gets the request headers whose names and values are included in the fingerprint, e.g. <c>Content-Type</c>.
+    /// Matching is case-insensitive. Empty by default. Adding or removing a header changes fingerprints the same way
+    /// as <see cref="FingerprintMode"/>.
+    /// </summary>
+    public ISet<string> FingerprintHeaders { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Gets the HTTP methods the middleware applies to.</summary>
     public ISet<string> Methods { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "POST", "PATCH" };
 
@@ -72,6 +86,16 @@ public sealed class IdempotencyOptions
         if (CleanupInterval < TimeSpan.Zero)
         {
             throw new InvalidOperationException("IdempotencyOptions.CleanupInterval must not be negative.");
+        }
+
+        if (!Enum.IsDefined(FingerprintMode))
+        {
+            throw new InvalidOperationException("IdempotencyOptions.FingerprintMode is not a valid value.");
+        }
+
+        if (FingerprintHeaders.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new InvalidOperationException("IdempotencyOptions.FingerprintHeaders must not contain empty names.");
         }
     }
 }

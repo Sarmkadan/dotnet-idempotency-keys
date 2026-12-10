@@ -79,7 +79,8 @@ public sealed partial class IdempotencyMiddleware
             return;
         }
 
-        var fingerprint = await RequestFingerprint.ComputeAsync(context.Request, context.RequestAborted);
+        var fingerprint = await RequestFingerprint.ComputeAsync(
+            context.Request, _options.FingerprintMode, _options.FingerprintHeaders, context.RequestAborted);
         var begin = await _store.TryBeginAsync(key, fingerprint, _time.GetUtcNow(), _options.InFlightTimeout, context.RequestAborted);
         switch (begin.Outcome)
         {
