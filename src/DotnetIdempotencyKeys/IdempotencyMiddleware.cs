@@ -108,38 +108,67 @@ public sealed partial class IdempotencyMiddleware
         var originalBody = context.Response.Body;
         using var capture = new CaptureStream(originalBody, _options.MaxResponseBodyBytes);
         context.Response.Body = capture;
+        var completed = false;
         try
         {
             await _next(context);
-        }
-        catch
-        {
-            await _store.ReleaseAsync(key, CancellationToken.None);
-            throw;
+
+            var status = context.Response.StatusCode;
+            if (capture.Overflowed || (status >= 500 && !_options.CacheServerErrors) || context.RequestAborted.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (var header in context.Response.Headers)
+            {
+                if (_options.ReplayHeaders.Contains(header.Key))
+                {
+                    headers[header.Key] = header.Value.Where(v => v is not null).Select(v => v!).ToArray();
+                }
+            }
+
+            var response = new CachedResponse(status, headers, capture.Captured);
+            completed = await TryCompleteAsync(key, response);
         }
         finally
         {
             context.Response.Body = originalBody;
-        }
-
-        var status = context.Response.StatusCode;
-        if (capture.Overflowed || (status >= 500 && !_options.CacheServerErrors) || context.RequestAborted.IsCancellationRequested)
-        {
-            await _store.ReleaseAsync(key, CancellationToken.None);
-            return;
-        }
-
-        var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
-        foreach (var header in context.Response.Headers)
-        {
-            if (_options.ReplayHeaders.Contains(header.Key))
+            if (!completed)
             {
-                headers[header.Key] = header.Value.Where(v => v is not null).Select(v => v!).ToArray();
+                await TryReleaseAsync(key);
             }
         }
+    }
 
-        var response = new CachedResponse(status, headers, capture.Captured);
-        await _store.CompleteAsync(key, response, _time.GetUtcNow() + _options.Ttl, CancellationToken.None);
+    /// <summary>
+    /// Stores the response. A store failure is logged rather than rethrown, because the response has already been
+    /// written by then; the caller releases the key instead.
+    /// </summary>
+    private async Task<bool> TryCompleteAsync(string key, CachedResponse response)
+    {
+        try
+        {
+            await _store.CompleteAsync(key, response, _time.GetUtcNow() + _options.Ttl, CancellationToken.None);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            LogCompleteFailed(_logger, exception);
+            return false;
+        }
+    }
+
+    private async Task TryReleaseAsync(string key)
+    {
+        try
+        {
+            await _store.ReleaseAsync(key, CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            LogReleaseFailed(_logger, exception);
+        }
     }
 
     private async Task ReplayAsync(HttpContext context, CachedResponse cached)
@@ -177,4 +206,10 @@ public sealed partial class IdempotencyMiddleware
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Replaying cached response for idempotency key {Key}")]
     private static partial void LogReplay(ILogger logger, string key);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Failed to store idempotent response; the key was released")]
+    private static partial void LogCompleteFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Failed to release idempotency key")]
+    private static partial void LogReleaseFailed(ILogger logger, Exception exception);
 }

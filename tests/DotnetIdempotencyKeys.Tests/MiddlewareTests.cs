@@ -218,6 +218,21 @@ public abstract class MiddlewareTestsBase
     }
 
     [Fact]
+    public async Task HandlerCancels_KeyIsReleasedAndRetryExecutes()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/canceled", "k1"));
+        Assert.Null(await factory.Store.GetAsync("k1"));
+
+        await client.SendAsync(Http.Post("/canceled", "k1"));
+
+        Assert.Equal(2, factory.Effects.Get("canceled"));
+        Assert.Null(await factory.Store.GetAsync("k1"));
+    }
+
+    [Fact]
     public async Task ServerError_IsNotCachedByDefault()
     {
         using var factory = CreateFactory();

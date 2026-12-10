@@ -41,6 +41,12 @@ app.MapPost("/throws", (SideEffects effects) =>
     throw new InvalidOperationException("boom");
 }).RequireIdempotency();
 
+app.MapPost("/canceled", (SideEffects effects) =>
+{
+    effects.Increment("canceled");
+    throw new OperationCanceledException("client went away");
+}).RequireIdempotency();
+
 app.MapPost("/server-error", (SideEffects effects) =>
     Results.Problem(statusCode: 503, title: $"down {effects.Increment("server-error")}")).RequireIdempotency();
 
