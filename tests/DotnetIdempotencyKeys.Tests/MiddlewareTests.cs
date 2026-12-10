@@ -1,0 +1,349 @@
+using System.Net;
+
+namespace DotnetIdempotencyKeys.Tests;
+
+public abstract class MiddlewareTestsBase
+{
+    protected abstract TestFactory CreateFactory(Action<IdempotencyOptions>? options = null);
+
+    [Fact]
+    public async Task Retry_WithSameKeyAndBody_ReplaysWithoutSecondSideEffect()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/orders", "k1", """{"a":1}"""));
+        var second = await client.SendAsync(Http.Post("/orders", "k1", """{"a":1}"""));
+
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, second.StatusCode);
+        Assert.Equal(await first.Content.ReadAsByteArrayAsync(), await second.Content.ReadAsByteArrayAsync());
+        Assert.Equal(first.Headers.Location, second.Headers.Location);
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.False(first.Headers.Contains("Idempotent-Replayed"));
+        Assert.Equal(1, factory.Effects.Get("orders"));
+    }
+
+    [Fact]
+    public async Task Replay_DropsHeadersOutsideAllowlist()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/orders", "k1"));
+        var second = await client.SendAsync(Http.Post("/orders", "k1"));
+
+        Assert.True(first.Headers.Contains("X-Not-Allowlisted"));
+        Assert.False(second.Headers.Contains("X-Not-Allowlisted"));
+        Assert.Equal(first.Content.Headers.ContentType, second.Content.Headers.ContentType);
+    }
+
+    [Fact]
+    public async Task Replay_IncludesCustomAllowlistedHeader()
+    {
+        using var factory = CreateFactory(o => o.ReplayHeaders.Add("X-Not-Allowlisted"));
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/orders", "k1"));
+        var second = await client.SendAsync(Http.Post("/orders", "k1"));
+
+        Assert.Equal(first.Headers.GetValues("X-Not-Allowlisted"), second.Headers.GetValues("X-Not-Allowlisted"));
+    }
+
+    [Fact]
+    public async Task SameKey_DifferentBody_Returns422()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/orders", "k1", """{"a":1}"""));
+        var second = await client.SendAsync(Http.Post("/orders", "k1", """{"a":2}"""));
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, second.StatusCode);
+        Assert.Equal("application/problem+json", second.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(1, factory.Effects.Get("orders"));
+    }
+
+    [Fact]
+    public async Task SameKey_DifferentPath_Returns422()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/orders", "k1"));
+        var second = await client.SendAsync(Http.Post("/attribute", "k1"));
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, second.StatusCode);
+        Assert.Equal(0, factory.Effects.Get("attribute"));
+    }
+
+    [Fact]
+    public async Task DifferentKeys_ExecuteIndependently()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/orders", "k1"));
+        await client.SendAsync(Http.Post("/orders", "k2"));
+
+        Assert.Equal(2, factory.Effects.Get("orders"));
+    }
+
+    [Fact]
+    public async Task MissingKey_OnOptionalEndpoint_PassesThrough()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/orders", null));
+        await client.SendAsync(Http.Post("/orders", null));
+
+        Assert.Equal(2, factory.Effects.Get("orders"));
+    }
+
+    [Fact]
+    public async Task MissingKey_OnRequiredEndpoint_Returns400()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var response = await client.SendAsync(Http.Post("/strict", null));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, factory.Effects.Get("strict"));
+    }
+
+    [Fact]
+    public async Task MissingKey_WithGlobalRequireKey_Returns400()
+    {
+        using var factory = CreateFactory(o => o.RequireKey = true);
+        var client = factory.CreateClient();
+
+        var response = await client.SendAsync(Http.Post("/orders", null));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task TooLongKey_Returns400()
+    {
+        using var factory = CreateFactory(o => o.MaxKeyLength = 8);
+        var client = factory.CreateClient();
+
+        var response = await client.SendAsync(Http.Post("/orders", "123456789"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, factory.Effects.Get("orders"));
+    }
+
+    [Fact]
+    public async Task MultipleKeyValues_Returns400()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+        var request = Http.Post("/orders", "a");
+        request.Headers.Add("Idempotency-Key", "b");
+
+        var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task EndpointWithoutMetadata_IsNotIdempotent()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/plain", "k1"));
+        await client.SendAsync(Http.Post("/plain", "k1"));
+
+        Assert.Equal(2, factory.Effects.Get("plain"));
+    }
+
+    [Fact]
+    public async Task MethodNotInList_IsNotIdempotent()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/put", "k1", method: "PUT"));
+        await client.SendAsync(Http.Post("/put", "k1", method: "PUT"));
+
+        Assert.Equal(2, factory.Effects.Get("put"));
+    }
+
+    [Fact]
+    public async Task IdempotentAttribute_OnMinimalApiHandler_Works()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/attribute", "k1"));
+        var second = await client.SendAsync(Http.Post("/attribute", "k1"));
+
+        Assert.Equal(1, factory.Effects.Get("attribute"));
+        Assert.True(second.Headers.Contains("Idempotent-Replayed"));
+    }
+
+    [Fact]
+    public async Task IdempotentAttribute_OnController_ReplaysAndRequiresKey()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var missing = await client.SendAsync(Http.Post("/payments", null, """{"amount":5}"""));
+        var first = await client.SendAsync(Http.Post("/payments", "p1", """{"amount":5}"""));
+        var second = await client.SendAsync(Http.Post("/payments", "p1", """{"amount":5}"""));
+
+        Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, second.StatusCode);
+        Assert.Equal(await first.Content.ReadAsStringAsync(), await second.Content.ReadAsStringAsync());
+        Assert.Equal(1, factory.Effects.Get("payments"));
+    }
+
+    [Fact]
+    public async Task HandlerThrows_KeyIsReleasedForRetry()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/throws", "k1"));
+        var second = await client.SendAsync(Http.Post("/throws", "k1"));
+
+        Assert.Equal(HttpStatusCode.InternalServerError, first.StatusCode);
+        Assert.Equal(HttpStatusCode.InternalServerError, second.StatusCode);
+        Assert.Equal(2, factory.Effects.Get("throws"));
+        Assert.Null(await factory.Store.GetAsync("k1"));
+    }
+
+    [Fact]
+    public async Task ServerError_IsNotCachedByDefault()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/server-error", "k1"));
+        await client.SendAsync(Http.Post("/server-error", "k1"));
+
+        Assert.Equal(2, factory.Effects.Get("server-error"));
+    }
+
+    [Fact]
+    public async Task ServerError_IsCachedWhenEnabled()
+    {
+        using var factory = CreateFactory(o => o.CacheServerErrors = true);
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/server-error", "k1"));
+        var second = await client.SendAsync(Http.Post("/server-error", "k1"));
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, second.StatusCode);
+        Assert.Equal(1, factory.Effects.Get("server-error"));
+    }
+
+    [Fact]
+    public async Task ResponseOverSizeCap_IsPassedThroughButNotCached()
+    {
+        using var factory = CreateFactory(o => o.MaxResponseBodyBytes = 1024);
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/big", "k1"));
+        var second = await client.SendAsync(Http.Post("/big", "k1"));
+
+        Assert.Equal(4096, (await first.Content.ReadAsStringAsync()).Length);
+        Assert.False(second.Headers.Contains("Idempotent-Replayed"));
+        Assert.Equal(2, factory.Effects.Get("big"));
+    }
+
+    [Fact]
+    public async Task BinaryBody_ReplaysByteForByte()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await (await client.SendAsync(Http.Post("/binary", "k1"))).Content.ReadAsByteArrayAsync();
+        var second = await (await client.SendAsync(Http.Post("/binary", "k1"))).Content.ReadAsByteArrayAsync();
+
+        Assert.Equal(256, first.Length);
+        Assert.Equal(first, second);
+        Assert.Equal(1, factory.Effects.Get("binary"));
+    }
+
+    [Fact]
+    public async Task ConcurrentDuplicate_WhileInFlight_Returns409()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+        var effects = factory.Effects;
+
+        var firstTask = client.SendAsync(Http.Post("/slow", "k1"));
+        await WaitUntilAsync(() => effects.Get("slow-started") == 1);
+
+        var duplicate = await client.SendAsync(Http.Post("/slow", "k1"));
+        effects.Gate.SetResult();
+        var first = await firstTask;
+        var replay = await client.SendAsync(Http.Post("/slow", "k1"));
+
+        Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+        Assert.True(duplicate.Headers.Contains("Retry-After"));
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal(await first.Content.ReadAsStringAsync(), await replay.Content.ReadAsStringAsync());
+        Assert.Equal(1, effects.Get("slow"));
+    }
+
+    [Fact]
+    public async Task ParallelRace_ExactlyOneExecutes()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+        var effects = factory.Effects;
+
+        var tasks = Enumerable.Range(0, 20).Select(_ => client.SendAsync(Http.Post("/slow", "race"))).ToList();
+        await WaitUntilAsync(() => effects.Get("slow-started") == 1);
+        await WaitUntilAsync(() => tasks.Count(t => t.IsCompleted) == 19);
+        effects.Gate.SetResult();
+        var responses = await Task.WhenAll(tasks);
+
+        Assert.Equal(1, responses.Count(r => r.StatusCode == HttpStatusCode.OK));
+        Assert.Equal(19, responses.Count(r => r.StatusCode == HttpStatusCode.Conflict));
+        Assert.Equal(1, effects.Get("slow-started"));
+    }
+
+    [Fact]
+    public async Task ParallelRace_DistinctKeys_AllExecute()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var responses = await Task.WhenAll(Enumerable.Range(0, 25)
+            .Select(i => client.SendAsync(Http.Post("/orders", $"key-{i}"))));
+
+        Assert.All(responses, r => Assert.Equal(HttpStatusCode.Created, r.StatusCode));
+        Assert.Equal(25, factory.Effects.Get("orders"));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TimeoutException("Condition not met in time.");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+}
+
+public sealed class InMemoryMiddlewareTests : MiddlewareTestsBase
+{
+    protected override TestFactory CreateFactory(Action<IdempotencyOptions>? options = null) => TestFactory.InMemory(options);
+}
+
+public sealed class SqliteMiddlewareTests : MiddlewareTestsBase
+{
+    protected override TestFactory CreateFactory(Action<IdempotencyOptions>? options = null) => TestFactory.Sqlite(options);
+}

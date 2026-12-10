@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DotnetIdempotencyKeys/DotnetIdempotencyKeys.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DotnetIdempotencyKeys.TestApp/DotnetIdempotencyKeys.TestApp.csproj" />
+    <Project Path="tests/DotnetIdempotencyKeys.Tests/DotnetIdempotencyKeys.Tests.csproj" />
+  </Folder>
+</Solution>

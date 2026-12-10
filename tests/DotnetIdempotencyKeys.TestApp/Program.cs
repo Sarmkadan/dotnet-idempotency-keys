@@ -1,0 +1,69 @@
+using DotnetIdempotencyKeys;
+using DotnetIdempotencyKeys.TestApp;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddIdempotency();
+builder.Services.AddSingleton<SideEffects>();
+builder.Services.AddControllers();
+
+var app = builder.Build();
+app.UseExceptionHandler(errorApp => errorApp.Run(ctx =>
+{
+    ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+    return Task.CompletedTask;
+}));
+app.UseIdempotency();
+
+app.MapPost("/orders", async (HttpRequest request, SideEffects effects, HttpResponse response) =>
+{
+    using var reader = new StreamReader(request.Body);
+    var body = await reader.ReadToEndAsync();
+    var id = effects.Increment("orders");
+    response.Headers["X-Not-Allowlisted"] = $"value-{id}";
+    return Results.Created($"/orders/{id}", new { id, echo = body });
+}).RequireIdempotency();
+
+app.MapPost("/strict", (SideEffects effects) => Results.Ok(new { n = effects.Increment("strict") }))
+    .RequireIdempotency(requireKey: true);
+
+app.MapPost("/attribute", [Idempotent] (SideEffects effects) => Results.Ok(new { n = effects.Increment("attribute") }));
+
+app.MapPost("/slow", async (SideEffects effects) =>
+{
+    effects.Increment("slow-started");
+    await effects.Gate.Task;
+    return Results.Ok(new { n = effects.Increment("slow") });
+}).RequireIdempotency();
+
+app.MapPost("/throws", (SideEffects effects) =>
+{
+    effects.Increment("throws");
+    throw new InvalidOperationException("boom");
+}).RequireIdempotency();
+
+app.MapPost("/server-error", (SideEffects effects) =>
+    Results.Problem(statusCode: 503, title: $"down {effects.Increment("server-error")}")).RequireIdempotency();
+
+app.MapPost("/big", (SideEffects effects) =>
+{
+    effects.Increment("big");
+    return Results.Text(new string('x', 4096));
+}).RequireIdempotency();
+
+app.MapPost("/binary", (SideEffects effects) =>
+{
+    var n = effects.Increment("binary");
+    var bytes = Enumerable.Range(0, 256).Select(i => (byte)((i + n) % 256)).ToArray();
+    return Results.Bytes(bytes, "application/octet-stream");
+}).RequireIdempotency();
+
+app.MapPost("/plain", (SideEffects effects) => Results.Ok(new { n = effects.Increment("plain") }));
+
+app.MapPut("/put", (SideEffects effects) => Results.Ok(new { n = effects.Increment("put") })).RequireIdempotency();
+
+app.MapControllers();
+
+app.Run();
+
+/// <summary>Entry point marker for WebApplicationFactory.</summary>
+public partial class Program;
