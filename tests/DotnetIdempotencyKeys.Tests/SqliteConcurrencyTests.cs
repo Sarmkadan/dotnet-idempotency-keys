@@ -25,6 +25,29 @@ public sealed class SqliteConcurrencyTests : IDisposable
     }
 
     [Fact]
+    public async Task ManyStoreInstances_Pooling0_ParallelSameKey_ExactlyOneStarts()
+    {
+        // Each store has its own in-process gate, so this exercises only cross-connection SQLite locking.
+        var connectionString = $"Data Source={_path};Pooling=False";
+        var stores = Enumerable.Range(0, 8).Select(_ => new SqliteIdempotencyStore(connectionString)).ToArray();
+        try
+        {
+            var results = await Task.WhenAll(Enumerable.Range(0, 64)
+                .Select(i => stores[i % stores.Length].TryBeginAsync("same-key", "fp", Now, TimeSpan.FromMinutes(1))));
+
+            Assert.Equal(1, results.Count(r => r.Outcome == BeginOutcome.Started));
+            Assert.Equal(63, results.Count(r => r.Outcome == BeginOutcome.InProgress));
+        }
+        finally
+        {
+            foreach (var store in stores)
+            {
+                store.Dispose();
+            }
+        }
+    }
+
+    [Fact]
     public async Task TwoStoreInstances_ManyKeys_NoBusyErrors()
     {
         using var first = new SqliteIdempotencyStore(ConnectionString);
