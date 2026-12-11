@@ -78,6 +78,8 @@ For MVC, put `[Idempotent]` on a controller or action.
 | `RequireKey` | false | Global default for missing keys |
 | `CacheServerErrors` | false | Cache 5xx responses too |
 | `NonCacheableStatusCodes` | 408, 425, 429 | Responses with these codes release the key instead of being cached |
+| `FingerprintMode` | `Raw` | `Raw` hashes body bytes as sent; `CanonicalJson` ignores property order and whitespace in `application/json` bodies. Changing it makes retries of keys recorded under the old mode fail with 422 |
+| `FingerprintHeaders` | empty | Request headers (e.g. `Content-Type`) included in the fingerprint, matched case-insensitively |
 | `Methods` | POST, PATCH | Methods the middleware handles |
 | `ReplayHeaders` | Content-Type, Content-Language, Location, ETag, Last-Modified, Cache-Control, Content-Encoding, Vary | Headers stored and replayed |
 | `CleanupInterval` | 5 min | Background removal of expired records; zero disables |
