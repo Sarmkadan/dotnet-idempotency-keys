@@ -95,7 +95,8 @@ public sealed partial class IdempotencyMiddleware
         switch (begin.Outcome)
         {
             case BeginOutcome.FingerprintMismatch:
-                LogMismatch(_logger, key);
+                var mismatchKeyId = KeyLogToken.From(key);
+                LogMismatch(_logger, mismatchKeyId);
                 await WriteProblemAsync(context, StatusCodes.Status422UnprocessableEntity, "Idempotency key reused",
                     "This idempotency key was already used with a different request payload.");
                 return;
@@ -105,7 +106,8 @@ public sealed partial class IdempotencyMiddleware
                     "A request with this idempotency key is still being processed.");
                 return;
             case BeginOutcome.Completed:
-                LogReplay(_logger, key);
+                var replayKeyId = KeyLogToken.From(key);
+                LogReplay(_logger, replayKeyId);
                 await ReplayAsync(context, begin.Existing!.Response!);
                 return;
             default:
@@ -212,11 +214,11 @@ public sealed partial class IdempotencyMiddleware
         await JsonSerializer.SerializeAsync(context.Response.Body, payload, cancellationToken: context.RequestAborted);
     }
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Idempotency key {Key} reused with a different payload")]
-    private static partial void LogMismatch(ILogger logger, string key);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Idempotency key {KeyId} reused with a different payload")]
+    private static partial void LogMismatch(ILogger logger, string keyId);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Replaying cached response for idempotency key {Key}")]
-    private static partial void LogReplay(ILogger logger, string key);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Replaying cached response for idempotency key {KeyId}")]
+    private static partial void LogReplay(ILogger logger, string keyId);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Failed to store idempotent response; the key was released")]
     private static partial void LogCompleteFailed(ILogger logger, Exception exception);
