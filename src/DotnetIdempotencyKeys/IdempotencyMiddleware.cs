@@ -51,6 +51,13 @@ public sealed partial class IdempotencyMiddleware
         }
 
         var values = context.Request.Headers[_options.HeaderName];
+        if (values.Count > 1)
+        {
+            await WriteProblemAsync(context, StatusCodes.Status400BadRequest, "Invalid idempotency key",
+                $"Exactly one '{_options.HeaderName}' header value is allowed.");
+            return;
+        }
+
         if (values.Count == 0 || string.IsNullOrEmpty(values[0]))
         {
             if (metadata.RequireKey ?? _options.RequireKey)
@@ -64,19 +71,22 @@ public sealed partial class IdempotencyMiddleware
             return;
         }
 
-        if (values.Count > 1)
-        {
-            await WriteProblemAsync(context, StatusCodes.Status400BadRequest, "Invalid idempotency key",
-                $"Exactly one '{_options.HeaderName}' header value is allowed.");
-            return;
-        }
-
         var key = values[0]!;
         if (key.Length > _options.MaxKeyLength)
         {
             await WriteProblemAsync(context, StatusCodes.Status400BadRequest, "Invalid idempotency key",
                 $"The idempotency key must be at most {_options.MaxKeyLength} characters.");
             return;
+        }
+
+        foreach (var c in key)
+        {
+            if (c < 0x20 || c > 0x7E)
+            {
+                await WriteProblemAsync(context, StatusCodes.Status400BadRequest, "Invalid idempotency key",
+                    "The idempotency key may contain only printable ASCII characters.");
+                return;
+            }
         }
 
         var fingerprint = await RequestFingerprint.ComputeAsync(

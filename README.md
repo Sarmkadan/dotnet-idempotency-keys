@@ -16,6 +16,7 @@ running the handler again.
 | Same key while the first request is still running | `409 Conflict` with `Retry-After: 1` |
 | Handler throws, returns 5xx, 408, 425 or 429, or body exceeds the cap | Key released, client may retry |
 | Missing key on an endpoint that requires one | `400 Bad Request` |
+| Key with control or non-ASCII characters | `400 Bad Request` |
 
 The request fingerprint is a SHA-256 of method, path, query string and raw body.
 
