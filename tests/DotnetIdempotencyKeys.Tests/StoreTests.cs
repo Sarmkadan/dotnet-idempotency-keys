@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace DotnetIdempotencyKeys.Tests;
 
 public abstract class StoreTestsBase
@@ -201,6 +203,83 @@ public sealed class SqliteStoreTests : StoreTestsBase, IDisposable
     public void Constructor_RejectsUnsafeTableName()
     {
         Assert.Throws<ArgumentException>(() => new SqliteIdempotencyStore("Data Source=:memory:", "x; DROP TABLE y"));
+    }
+
+    [Theory]
+    [InlineData("order")]
+    [InlineData("group")]
+    [InlineData("index")]
+    [InlineData("table")]
+    [InlineData("2026_keys")]
+    [InlineData("_x")]
+    public async Task TableName_KeywordOrLeadingDigit_Works(string tableName)
+    {
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var store = new SqliteIdempotencyStore("Data Source=:memory:", tableName);
+        _stores.Add(store);
+
+        Assert.Equal(BeginOutcome.Started, (await store.TryBeginAsync("k", "fp", now, TimeSpan.FromMinutes(1))).Outcome);
+        await store.CompleteAsync("k", new CachedResponse(200, new Dictionary<string, string[]>(), [1]), now.AddHours(1));
+        Assert.Equal(BeginOutcome.Completed, (await store.TryBeginAsync("k", "fp", now, TimeSpan.FromMinutes(1))).Outcome);
+        Assert.Equal(1, await store.RemoveExpiredAsync(now.AddDays(2)));
+    }
+
+    public static TheoryData<string> InvalidTableNames() => new()
+    {
+        "",
+        "a-b",
+        "a b",
+        "a\"b",
+        "таблица",
+        "sqlite_keys",
+        "SQLITE_x",
+        new string('a', 129),
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidTableNames))]
+    public void TableName_Invalid_Throws(string tableName)
+    {
+        var ex = Assert.Throws<ArgumentException>(() => new SqliteIdempotencyStore("Data Source=:memory:", tableName));
+
+        Assert.Equal("tableName", ex.ParamName);
+    }
+
+    [Fact]
+    public async Task DefaultTable_ExistingDatabaseFile_StillReadable()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"idem-{Guid.NewGuid():N}.db");
+        try
+        {
+            var cs = $"Data Source={path};Pooling=False";
+            var now = DateTimeOffset.UnixEpoch;
+            using (var raw = new SqliteConnection(cs))
+            {
+                raw.Open();
+                using (var ddl = raw.CreateCommand())
+                {
+                    ddl.CommandText = "CREATE TABLE idempotency_keys (key TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status_code INTEGER NULL, headers TEXT NULL, body BLOB NULL)";
+                    ddl.ExecuteNonQuery();
+                }
+
+                using var insert = raw.CreateCommand();
+                insert.CommandText = "INSERT INTO idempotency_keys (key, fingerprint, status, created_at, expires_at) VALUES ('k', 'fp', 0, $created, $exp)";
+                insert.Parameters.AddWithValue("$created", now.ToUnixTimeMilliseconds());
+                insert.Parameters.AddWithValue("$exp", now.AddDays(1).ToUnixTimeMilliseconds());
+                insert.ExecuteNonQuery();
+            }
+
+            using var store = new SqliteIdempotencyStore(cs);
+            var record = await store.GetAsync("k");
+
+            Assert.NotNull(record);
+            Assert.Equal(IdempotencyStatus.InProgress, record.Status);
+            Assert.Equal("fp", record.Fingerprint);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Fact]

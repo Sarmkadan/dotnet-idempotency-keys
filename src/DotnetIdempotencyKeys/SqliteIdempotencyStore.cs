@@ -10,23 +10,29 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
 {
     private readonly string _connectionString;
     private readonly string _table;
+    private readonly string _index;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly SqliteConnection? _keepAlive;
     private bool _initialized;
 
     /// <summary>Creates a store for the given connection string.</summary>
     /// <param name="connectionString">A Microsoft.Data.Sqlite connection string.</param>
-    /// <param name="tableName">Table name; letters, digits and underscores only.</param>
+    /// <param name="tableName">Table name: 1 to 128 ASCII letters, digits or underscores, not starting with "sqlite_" (case-insensitive). SQL keywords and leading digits are accepted.</param>
     public SqliteIdempotencyStore(string connectionString, string tableName = "idempotency_keys")
     {
         ArgumentException.ThrowIfNullOrEmpty(connectionString);
-        if (string.IsNullOrEmpty(tableName) || !tableName.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))
+        if (string.IsNullOrEmpty(tableName)
+            || tableName.Length > 128
+            || tableName.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase)
+            || !tableName.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))
         {
-            throw new ArgumentException("Table name may contain only ASCII letters, digits and underscores.", nameof(tableName));
+            throw new ArgumentException("Table name must be 1 to 128 ASCII letters, digits or underscores and must not start with 'sqlite_'.", nameof(tableName));
         }
 
         _connectionString = connectionString;
-        _table = tableName;
+        // Quoted so that keywords (e.g. "order") and leading digits are valid identifiers; the character check above keeps quoting injection-safe.
+        _table = $"\"{tableName}\"";
+        _index = $"\"ix_{tableName}_expires_at\"";
 
         var builder = new SqliteConnectionStringBuilder(connectionString);
         if (builder.Mode == SqliteOpenMode.Memory
@@ -177,7 +183,7 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
                 headers TEXT NULL,
                 body BLOB NULL
             );
-            CREATE INDEX IF NOT EXISTS ix_{_table}_expires_at ON {_table} (expires_at);
+            CREATE INDEX IF NOT EXISTS {_index} ON {_table} (expires_at);
             """;
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
