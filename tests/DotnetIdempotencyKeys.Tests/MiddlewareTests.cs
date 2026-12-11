@@ -8,6 +8,8 @@ public abstract class MiddlewareTestsBase
 {
     protected abstract TestFactory CreateFactory(Action<IdempotencyOptions>? options = null);
 
+    private static readonly string[] MultiValues = ["first", "second"];
+
     [Fact]
     public async Task Retry_WithSameKeyAndBody_ReplaysWithoutSecondSideEffect()
     {
@@ -354,6 +356,97 @@ public abstract class MiddlewareTestsBase
         Assert.Equal(256, first.Length);
         Assert.Equal(first, second);
         Assert.Equal(1, factory.Effects.Get("binary"));
+    }
+
+    [Fact]
+    public async Task EmptyBody204_ReplaysAsNoContent()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/empty-204", "k1"));
+        var second = await client.SendAsync(Http.Post("/empty-204", "k1"));
+
+        Assert.Equal(HttpStatusCode.NoContent, first.StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, second.StatusCode);
+        Assert.Empty(await second.Content.ReadAsByteArrayAsync());
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal(1, factory.Effects.Get("empty-204"));
+    }
+
+    [Fact]
+    public async Task MultiValueAllowlistedHeader_ReplaysAllValuesInOrder()
+    {
+        using var factory = CreateFactory(o => o.ReplayHeaders.Add("X-Multi-Value"));
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/multi-value", "k1"));
+        var second = await client.SendAsync(Http.Post("/multi-value", "k1"));
+
+        Assert.Equal(MultiValues, first.Headers.GetValues("X-Multi-Value"));
+        Assert.Equal(MultiValues, second.Headers.GetValues("X-Multi-Value"));
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal(1, factory.Effects.Get("multi-value"));
+    }
+
+    [Fact]
+    public async Task ResponseAtExactBodyCap_IsCachedAndReplayed()
+    {
+        using var factory = CreateFactory(o => o.MaxResponseBodyBytes = 1024);
+        var client = factory.CreateClient();
+
+        var first = await (await client.SendAsync(Http.Post("/sized/1024", "k1"))).Content.ReadAsByteArrayAsync();
+        var second = await client.SendAsync(Http.Post("/sized/1024", "k1"));
+
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal(first, await second.Content.ReadAsByteArrayAsync());
+        Assert.Equal(1024, first.Length);
+        Assert.Equal(1, factory.Effects.Get("sized"));
+    }
+
+    [Fact]
+    public async Task ResponseOneByteOverBodyCap_IsNotCached()
+    {
+        using var factory = CreateFactory(o => o.MaxResponseBodyBytes = 1024);
+        var client = factory.CreateClient();
+
+        var first = await (await client.SendAsync(Http.Post("/sized/1025", "k1"))).Content.ReadAsByteArrayAsync();
+        var second = await client.SendAsync(Http.Post("/sized/1025", "k1"));
+
+        Assert.False(second.Headers.Contains("Idempotent-Replayed"));
+        Assert.Equal(1025, first.Length);
+        Assert.Equal(1025, (await second.Content.ReadAsByteArrayAsync()).Length);
+        Assert.Equal(2, factory.Effects.Get("sized"));
+    }
+
+    [Fact]
+    public async Task BodyWriterResponse_IsCapturedAndReplayed()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/body-writer", "k1"));
+        var second = await client.SendAsync(Http.Post("/body-writer", "k1"));
+
+        Assert.Equal("part-1-1;part-2", await first.Content.ReadAsStringAsync());
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal("part-1-1;part-2", await second.Content.ReadAsStringAsync());
+        Assert.Equal(1, factory.Effects.Get("body-writer"));
+    }
+
+    [Fact]
+    public async Task StartAsyncWithMidBodyFlush_IsCapturedAndReplayed()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/start-flush", "k1"));
+        var second = await client.SendAsync(Http.Post("/start-flush", "k1"));
+
+        Assert.Equal("head-1;tail", await first.Content.ReadAsStringAsync());
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal("head-1;tail", await second.Content.ReadAsStringAsync());
+        Assert.Equal(1, factory.Effects.Get("start-flush"));
     }
 
     [Fact]

@@ -93,6 +93,45 @@ app.MapPost("/gzip", (SideEffects effects, HttpResponse response) =>
     return Results.Bytes(buffer.ToArray(), "application/json");
 }).RequireIdempotency();
 
+app.MapPost("/empty-204", (SideEffects effects) =>
+{
+    effects.Increment("empty-204");
+    return Results.NoContent();
+}).RequireIdempotency();
+
+app.MapPost("/multi-value", (SideEffects effects, HttpResponse response) =>
+{
+    effects.Increment("multi-value");
+    response.Headers.Append("X-Multi-Value", "first");
+    response.Headers.Append("X-Multi-Value", "second");
+    return Results.Ok(new { ok = true });
+}).RequireIdempotency();
+
+app.MapPost("/sized/{bytes:int}", (int bytes, SideEffects effects) =>
+{
+    effects.Increment("sized");
+    return Results.Bytes(Enumerable.Range(0, bytes).Select(i => (byte)(i % 256)).ToArray(), "application/octet-stream");
+}).RequireIdempotency();
+
+app.MapPost("/body-writer", async (SideEffects effects, HttpResponse response) =>
+{
+    var n = effects.Increment("body-writer");
+    response.ContentType = "text/plain";
+    await response.BodyWriter.WriteAsync(Encoding.UTF8.GetBytes($"part-1-{n};"));
+    await response.BodyWriter.FlushAsync();
+    await response.BodyWriter.WriteAsync(Encoding.UTF8.GetBytes("part-2"));
+}).RequireIdempotency();
+
+app.MapPost("/start-flush", async (SideEffects effects, HttpResponse response) =>
+{
+    var n = effects.Increment("start-flush");
+    response.ContentType = "text/plain";
+    await response.StartAsync();
+    await response.WriteAsync($"head-{n};");
+    await response.Body.FlushAsync();
+    await response.WriteAsync("tail");
+}).RequireIdempotency();
+
 app.MapPost("/plain", (SideEffects effects) => Results.Ok(new { n = effects.Increment("plain") }));
 
 app.MapPut("/put", (SideEffects effects) => Results.Ok(new { n = effects.Increment("put") })).RequireIdempotency();
