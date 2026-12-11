@@ -32,7 +32,7 @@ public sealed class InMemoryIdempotencyStore : IIdempotencyStore
             }
 
             var lockToken = Guid.NewGuid().ToString("N");
-            _records[key] = new IdempotencyRecord(key, fingerprint, IdempotencyStatus.InProgress, now, now + lockTimeout, null);
+            _records[key] = new IdempotencyRecord(key, fingerprint, IdempotencyStatus.InProgress, now, ExpiryMath.Add(now, lockTimeout), null);
             _lockTokens[key] = lockToken;
             return Task.FromResult(new BeginResult(BeginOutcome.Started, null, lockToken));
         }

@@ -162,7 +162,7 @@ public sealed partial class IdempotencyMiddleware
     {
         try
         {
-            await _store.CompleteAsync(key, response, _time.GetUtcNow() + _options.Ttl, lockToken, CancellationToken.None);
+            await _store.CompleteAsync(key, response, ExpiryMath.Add(_time.GetUtcNow(), _options.Ttl), lockToken, CancellationToken.None);
             return true;
         }
         catch (Exception exception)

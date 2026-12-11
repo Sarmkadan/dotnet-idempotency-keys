@@ -98,7 +98,7 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
                 insert.Parameters.AddWithValue("$key", key);
                 insert.Parameters.AddWithValue("$fp", fingerprint);
                 insert.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
-                insert.Parameters.AddWithValue("$exp", (now + lockTimeout).ToUnixTimeMilliseconds());
+                insert.Parameters.AddWithValue("$exp", ExpiryMath.Add(now, lockTimeout).ToUnixTimeMilliseconds());
                 insert.Parameters.AddWithValue("$token", lockToken);
                 return await insert.ExecuteNonQueryAsync(cancellationToken);
             }
