@@ -32,6 +32,6 @@ public sealed record IdempotencyRecord(
 
 /// <summary>A response captured for byte-for-byte replay.</summary>
 /// <param name="StatusCode">The HTTP status code.</param>
-/// <param name="Headers">Allowlisted response headers.</param>
+/// <param name="Headers">Allowlisted response headers. Stores return a case-insensitive dictionary, so lookups by any casing of a header name succeed.</param>
 /// <param name="Body">The raw response body.</param>
 public sealed record CachedResponse(int StatusCode, IReadOnlyDictionary<string, string[]> Headers, byte[] Body);

@@ -43,7 +43,14 @@ public sealed class InMemoryIdempotencyStore : IIdempotencyStore
         {
             if (_records.TryGetValue(key, out var existing) && existing.Status == IdempotencyStatus.InProgress)
             {
-                _records[key] = existing with { Status = IdempotencyStatus.Completed, ExpiresAt = expiresAt, Response = response };
+                var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (name, values) in response.Headers)
+                {
+                    headers[name] = values;
+                }
+
+                var detached = response with { Headers = headers };
+                _records[key] = existing with { Status = IdempotencyStatus.Completed, ExpiresAt = expiresAt, Response = detached };
             }
         }
 

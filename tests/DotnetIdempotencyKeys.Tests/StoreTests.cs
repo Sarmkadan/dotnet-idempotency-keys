@@ -63,6 +63,49 @@ public abstract class StoreTestsBase
     }
 
     [Fact]
+    public async Task CompletedResponse_Headers_AreCaseInsensitive()
+    {
+        var store = CreateStore();
+        await store.TryBeginAsync("k", "fp", Now, TimeSpan.FromMinutes(1));
+        await store.CompleteAsync("k", Response(), Now.AddHours(1));
+
+        var result = await store.TryBeginAsync("k", "fp", Now.AddMinutes(30), TimeSpan.FromMinutes(1));
+
+        var cached = result.Existing!.Response!;
+        Assert.Equal(["/x/1"], cached.Headers["location"]);
+        Assert.True(cached.Headers.ContainsKey("CONTENT-TYPE"));
+        Assert.Equal(2, cached.Headers.Count);
+    }
+
+    [Fact]
+    public async Task GetAsync_CompletedResponse_Headers_AreCaseInsensitive()
+    {
+        var store = CreateStore();
+        await store.TryBeginAsync("k", "fp", Now, TimeSpan.FromMinutes(1));
+        await store.CompleteAsync("k", Response(), Now.AddHours(1));
+
+        var cached = (await store.GetAsync("k"))!.Response!;
+
+        Assert.Equal(["/x/1"], cached.Headers["location"]);
+        Assert.True(cached.Headers.ContainsKey("CONTENT-TYPE"));
+        Assert.Equal(2, cached.Headers.Count);
+    }
+
+    [Fact]
+    public async Task Complete_DetachesFromCallerDictionary()
+    {
+        var store = CreateStore();
+        var headers = new Dictionary<string, string[]> { ["Content-Type"] = ["application/json"], ["Location"] = ["/x/1"] };
+        await store.TryBeginAsync("k", "fp", Now, TimeSpan.FromMinutes(1));
+        await store.CompleteAsync("k", new CachedResponse(201, headers, [1]), Now.AddHours(1));
+
+        headers["X-Late"] = ["mutated"];
+
+        var cached = (await store.GetAsync("k"))!.Response!;
+        Assert.Equal(2, cached.Headers.Count);
+    }
+
+    [Fact]
     public async Task Release_InProgress_FreesKey()
     {
         var store = CreateStore();

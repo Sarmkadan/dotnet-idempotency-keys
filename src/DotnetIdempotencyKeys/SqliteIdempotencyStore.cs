@@ -198,8 +198,13 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
         CachedResponse? response = null;
         if (status == IdempotencyStatus.Completed)
         {
-            var headers = JsonSerializer.Deserialize<Dictionary<string, string[]>>(reader.GetString(5))
-                ?? new Dictionary<string, string[]>();
+            var stored = JsonSerializer.Deserialize<Dictionary<string, string[]>>(reader.GetString(5));
+            var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, values) in stored ?? new Dictionary<string, string[]>())
+            {
+                headers[name] = values;
+            }
+
             var body = reader.IsDBNull(6) ? [] : (byte[])reader.GetValue(6);
             response = new CachedResponse(reader.GetInt32(4), headers, body);
         }
