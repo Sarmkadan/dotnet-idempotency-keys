@@ -45,4 +45,21 @@ public static class IdempotencyServiceCollectionExtensions
         services.AddSingleton<IIdempotencyStore>(_ => new SqliteIdempotencyStore(connectionString, tableName));
         return services;
     }
+
+    /// <summary>Replaces the idempotency store with <see cref="SqliteIdempotencyStore"/> configured by <paramref name="configure"/>.</summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="connectionString">The SQLite connection string.</param>
+    /// <param name="tableName">The table name.</param>
+    /// <param name="configure">Callback that sets the busy timeout and write-ahead-logging options.</param>
+    public static IServiceCollection AddSqliteIdempotencyStore(this IServiceCollection services, string connectionString, string tableName, Action<SqliteIdempotencyStoreOptions> configure)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentException.ThrowIfNullOrEmpty(connectionString);
+        ArgumentNullException.ThrowIfNull(configure);
+        var options = new SqliteIdempotencyStoreOptions();
+        configure(options);
+        services.RemoveAll<IIdempotencyStore>();
+        services.AddSingleton<IIdempotencyStore>(_ => new SqliteIdempotencyStore(connectionString, tableName, options));
+        return services;
+    }
 }

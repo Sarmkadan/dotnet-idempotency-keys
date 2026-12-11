@@ -14,14 +14,27 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
     private readonly string _index;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly SqliteConnection? _keepAlive;
+    private readonly int _busyTimeoutMs;
+    private readonly bool _useWriteAheadLog;
     private bool _initialized;
 
     /// <summary>Creates a store for the given connection string.</summary>
     /// <param name="connectionString">A Microsoft.Data.Sqlite connection string.</param>
     /// <param name="tableName">Table name: 1 to 128 ASCII letters, digits or underscores, not starting with "sqlite_" (case-insensitive). SQL keywords and leading digits are accepted.</param>
     public SqliteIdempotencyStore(string connectionString, string tableName = "idempotency_keys")
+        : this(connectionString, tableName, new SqliteIdempotencyStoreOptions())
+    {
+    }
+
+    /// <summary>Creates a store with explicit busy-timeout and journal-mode settings.</summary>
+    /// <param name="connectionString">A Microsoft.Data.Sqlite connection string.</param>
+    /// <param name="tableName">Table name, validated as in the other constructor.</param>
+    /// <param name="options">Busy timeout and write-ahead-logging settings.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="SqliteIdempotencyStoreOptions.BusyTimeout"/> is negative or exceeds <see cref="int.MaxValue"/> milliseconds.</exception>
+    public SqliteIdempotencyStore(string connectionString, string tableName, SqliteIdempotencyStoreOptions options)
     {
         ArgumentException.ThrowIfNullOrEmpty(connectionString);
+        ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrEmpty(tableName)
             || tableName.Length > 128
             || tableName.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase)
@@ -30,11 +43,17 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
             throw new ArgumentException("Table name must be 1 to 128 ASCII letters, digits or underscores and must not start with 'sqlite_'.", nameof(tableName));
         }
 
+        if (options.BusyTimeout < TimeSpan.Zero || options.BusyTimeout > TimeSpan.FromMilliseconds(int.MaxValue))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.BusyTimeout, "BusyTimeout must be between zero and int.MaxValue milliseconds.");
+        }
+
         _connectionString = connectionString;
         _tableName = tableName;
         // Quoted so that keywords (e.g. "order") and leading digits are valid identifiers; the character check above keeps quoting injection-safe.
         _table = $"\"{tableName}\"";
         _index = $"\"ix_{tableName}_expires_at\"";
+        _busyTimeoutMs = (int)options.BusyTimeout.TotalMilliseconds;
 
         var builder = new SqliteConnectionStringBuilder(connectionString);
         if (builder.Mode == SqliteOpenMode.Memory
@@ -42,8 +61,13 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
             || builder.DataSource.Contains("mode=memory", StringComparison.OrdinalIgnoreCase))
         {
             // An in-memory database lives only as long as its connection, so one shared connection is used.
+            // It is never shared with another process, so there is no lock contention to time out and WAL does not apply.
             _keepAlive = new SqliteConnection(connectionString);
             _keepAlive.Open();
+        }
+        else
+        {
+            _useWriteAheadLog = options.UseWriteAheadLog;
         }
     }
 
@@ -55,7 +79,9 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
         return await WithConnectionAsync(async conn =>
         {
             var lockToken = Guid.NewGuid().ToString("N");
-            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken);
+            // BEGIN IMMEDIATE takes the write lock up front, so a competing process is waited for by the busy timeout
+            // instead of making a deferred read-then-write upgrade fail with SQLITE_BUSY.
+            await using var tx = conn.BeginTransaction(deferred: false);
             await using var insert = conn.CreateCommand();
             insert.Transaction = tx;
             insert.CommandText = $"""
@@ -165,6 +191,13 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
             {
                 owned = new SqliteConnection(_connectionString);
                 await owned.OpenAsync(cancellationToken);
+                // busy_timeout is per connection, and a file-database store opens a new connection for each call.
+                await using (var pragma = owned.CreateCommand())
+                {
+                    pragma.CommandText = $"PRAGMA busy_timeout = {_busyTimeoutMs}";
+                    await pragma.ExecuteNonQueryAsync(cancellationToken);
+                }
+
                 conn = owned;
             }
 
@@ -195,6 +228,14 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
 
     private async Task EnsureSchemaAsync(SqliteConnection conn, CancellationToken cancellationToken)
     {
+        if (_useWriteAheadLog)
+        {
+            // Switching the journal mode needs an exclusive lock, so this runs after busy_timeout is set on the connection.
+            await using var wal = conn.CreateCommand();
+            wal.CommandText = "PRAGMA journal_mode = WAL";
+            await wal.ExecuteScalarAsync(cancellationToken);
+        }
+
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {_table} (
