@@ -14,7 +14,7 @@ running the handler again.
 | Retry with same key and same payload | Cached response replayed, `Idempotent-Replayed: true` |
 | Same key, different payload / path | `422 Unprocessable Entity` |
 | Same key while the first request is still running | `409 Conflict` with `Retry-After: 1` |
-| Handler throws, returns 5xx, or body exceeds the cap | Key released, client may retry |
+| Handler throws, returns 5xx, 408, 425 or 429, or body exceeds the cap | Key released, client may retry |
 | Missing key on an endpoint that requires one | `400 Bad Request` |
 
 The request fingerprint is a SHA-256 of method, path, query string and raw body.
@@ -76,6 +76,7 @@ For MVC, put `[Idempotent]` on a controller or action.
 | `MaxResponseBodyBytes` | 1 MiB | Responses above this are passed through uncached |
 | `RequireKey` | false | Global default for missing keys |
 | `CacheServerErrors` | false | Cache 5xx responses too |
+| `NonCacheableStatusCodes` | 408, 425, 429 | Responses with these codes release the key instead of being cached |
 | `Methods` | POST, PATCH | Methods the middleware handles |
 | `ReplayHeaders` | Content-Type, Content-Language, Location, ETag, Last-Modified, Cache-Control | Headers stored and replayed |
 | `CleanupInterval` | 5 min | Background removal of expired records; zero disables |

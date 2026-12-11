@@ -36,6 +36,12 @@ public sealed class IdempotencyOptions
     public bool CacheServerErrors { get; set; }
 
     /// <summary>
+    /// Gets the response status codes that are never cached. A response with one of these codes releases the key so
+    /// that the client's retry executes the handler again. Defaults to 408, 425 and 429, which tell the client to retry.
+    /// </summary>
+    public ISet<int> NonCacheableStatusCodes { get; } = new HashSet<int> { 408, 425, 429 };
+
+    /// <summary>
     /// Gets or sets how the request body is fingerprinted. The default <see cref="FingerprintMode.Raw"/> treats any
     /// byte difference as a different request. Changing this value makes retries of keys recorded under the previous
     /// mode fail with 422, so change it only when no in-flight keys are expected to be retried.

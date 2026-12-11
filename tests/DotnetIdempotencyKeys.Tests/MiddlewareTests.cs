@@ -258,6 +258,50 @@ public abstract class MiddlewareTestsBase
     }
 
     [Fact]
+    public async Task TransientStatus_IsNotCached_AndRetryExecutes()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/throttled", "k1"));
+        var second = await client.SendAsync(Http.Post("/throttled", "k1"));
+        var third = await client.SendAsync(Http.Post("/throttled", "k1"));
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, first.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        Assert.False(second.Headers.Contains("Idempotent-Replayed"));
+        Assert.Equal(HttpStatusCode.OK, third.StatusCode);
+        Assert.Equal("true", third.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal(2, factory.Effects.Get("throttled"));
+    }
+
+    [Fact]
+    public async Task TransientStatus_IsCachedWhenSetIsCleared()
+    {
+        using var factory = CreateFactory(o => o.NonCacheableStatusCodes.Clear());
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/throttled", "k1"));
+        var second = await client.SendAsync(Http.Post("/throttled", "k1"));
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, first.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, second.StatusCode);
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal(1, factory.Effects.Get("throttled"));
+    }
+
+    [Fact]
+    public async Task TransientStatus_ReleasesKey()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        await client.SendAsync(Http.Post("/throttled", "k1"));
+
+        Assert.Null(await factory.Store.GetAsync("k1"));
+    }
+
+    [Fact]
     public async Task ResponseOverSizeCap_IsPassedThroughButNotCached()
     {
         using var factory = CreateFactory(o => o.MaxResponseBodyBytes = 1024);

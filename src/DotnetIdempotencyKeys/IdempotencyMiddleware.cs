@@ -115,7 +115,7 @@ public sealed partial class IdempotencyMiddleware
             await _next(context);
 
             var status = context.Response.StatusCode;
-            if (capture.Overflowed || (status >= 500 && !_options.CacheServerErrors) || context.RequestAborted.IsCancellationRequested)
+            if (capture.Overflowed || (status >= 500 && !_options.CacheServerErrors) || _options.NonCacheableStatusCodes.Contains(status) || context.RequestAborted.IsCancellationRequested)
             {
                 return;
             }

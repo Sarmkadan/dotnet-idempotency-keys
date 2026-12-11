@@ -50,6 +50,8 @@ app.MapPost("/canceled", (SideEffects effects) =>
 app.MapPost("/server-error", (SideEffects effects) =>
     Results.Problem(statusCode: 503, title: $"down {effects.Increment("server-error")}")).RequireIdempotency();
 
+app.MapPost("/throttled", (SideEffects effects) => effects.Increment("throttled") == 1 ? Results.StatusCode(429) : Results.Ok(new { ok = true })).RequireIdempotency();
+
 app.MapPost("/big", (SideEffects effects) =>
 {
     effects.Increment("big");
