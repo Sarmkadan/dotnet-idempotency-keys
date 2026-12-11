@@ -9,6 +9,15 @@ namespace DotnetIdempotencyKeys.Tests;
 public class FingerprintAndOptionsTests
 {
     [Fact]
+    public void DefaultReplayHeaders_ContainContentEncodingAndVary()
+    {
+        var options = new IdempotencyOptions();
+
+        Assert.Contains("content-encoding", options.ReplayHeaders);
+        Assert.Contains("VARY", options.ReplayHeaders);
+    }
+
+    [Fact]
     public async Task CanonicalJson_IgnoresPropertyOrderAndWhitespace()
     {
         var compact = await FingerprintAsync("""{"a":1,"b":{"x":true,"y":null}}""", FingerprintMode.CanonicalJson);

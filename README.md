@@ -79,8 +79,10 @@ For MVC, put `[Idempotent]` on a controller or action.
 | `CacheServerErrors` | false | Cache 5xx responses too |
 | `NonCacheableStatusCodes` | 408, 425, 429 | Responses with these codes release the key instead of being cached |
 | `Methods` | POST, PATCH | Methods the middleware handles |
-| `ReplayHeaders` | Content-Type, Content-Language, Location, ETag, Last-Modified, Cache-Control | Headers stored and replayed |
+| `ReplayHeaders` | Content-Type, Content-Language, Location, ETag, Last-Modified, Cache-Control, Content-Encoding, Vary | Headers stored and replayed |
 | `CleanupInterval` | 5 min | Background removal of expired records; zero disables |
+
+Register response compression before `UseIdempotency` (outside it) so the cache stores the identity representation and a retry with a different `Accept-Encoding` is not served a gzip body.
 
 ### Stores
 

@@ -1,4 +1,6 @@
+using System.IO.Compression;
 using System.Net;
+using System.Text;
 
 namespace DotnetIdempotencyKeys.Tests;
 
@@ -22,6 +24,31 @@ public abstract class MiddlewareTestsBase
         Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
         Assert.False(first.Headers.Contains("Idempotent-Replayed"));
         Assert.Equal(1, factory.Effects.Get("orders"));
+    }
+
+    [Fact]
+    public async Task Replay_PreservesContentEncodingOfCompressedBody()
+    {
+        using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var first = await client.SendAsync(Http.Post("/gzip", "k1"));
+        var second = await client.SendAsync(Http.Post("/gzip", "k1"));
+
+        Assert.Equal("true", second.Headers.GetValues("Idempotent-Replayed").Single());
+        Assert.Equal("gzip", Assert.Single(second.Content.Headers.ContentEncoding));
+        Assert.Contains("Accept-Encoding", second.Headers.Vary);
+
+        var firstBytes = await first.Content.ReadAsByteArrayAsync();
+        var secondBytes = await second.Content.ReadAsByteArrayAsync();
+        Assert.Equal(firstBytes, secondBytes);
+
+        using var input = new MemoryStream(secondBytes);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        gzip.CopyTo(output);
+        Assert.Equal("{\"n\":1}", Encoding.UTF8.GetString(output.ToArray()));
+        Assert.Equal(1, factory.Effects.Get("gzip"));
     }
 
     [Fact]

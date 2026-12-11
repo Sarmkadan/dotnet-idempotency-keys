@@ -1,3 +1,5 @@
+using System.IO.Compression;
+using System.Text;
 using DotnetIdempotencyKeys;
 using DotnetIdempotencyKeys.TestApp;
 
@@ -63,6 +65,20 @@ app.MapPost("/binary", (SideEffects effects) =>
     var n = effects.Increment("binary");
     var bytes = Enumerable.Range(0, 256).Select(i => (byte)((i + n) % 256)).ToArray();
     return Results.Bytes(bytes, "application/octet-stream");
+}).RequireIdempotency();
+
+app.MapPost("/gzip", (SideEffects effects, HttpResponse response) =>
+{
+    var n = effects.Increment("gzip");
+    using var buffer = new MemoryStream();
+    using (var gzip = new GZipStream(buffer, CompressionLevel.Fastest, leaveOpen: true))
+    {
+        gzip.Write(Encoding.UTF8.GetBytes($"{{\"n\":{n}}}"));
+    }
+
+    response.Headers.ContentEncoding = "gzip";
+    response.Headers.Vary = "Accept-Encoding";
+    return Results.Bytes(buffer.ToArray(), "application/json");
 }).RequireIdempotency();
 
 app.MapPost("/plain", (SideEffects effects) => Results.Ok(new { n = effects.Increment("plain") }));

@@ -69,6 +69,8 @@ public sealed class IdempotencyOptions
         "ETag",
         "Last-Modified",
         "Cache-Control",
+        "Content-Encoding",
+        "Vary",
     };
 
     /// <summary>Gets or sets how often the background cleanup removes expired records. Zero disables it.</summary>
