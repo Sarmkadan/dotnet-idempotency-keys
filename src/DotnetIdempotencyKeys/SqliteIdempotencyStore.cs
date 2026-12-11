@@ -82,23 +82,28 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
             // BEGIN IMMEDIATE takes the write lock up front, so a competing process is waited for by the busy timeout
             // instead of making a deferred read-then-write upgrade fail with SQLITE_BUSY.
             await using var tx = conn.BeginTransaction(deferred: false);
-            await using var insert = conn.CreateCommand();
-            insert.Transaction = tx;
-            insert.CommandText = $"""
-                INSERT INTO {_table} (key, fingerprint, status, created_at, expires_at, status_code, headers, body, lock_token)
-                VALUES ($key, $fp, 0, $now, $exp, NULL, NULL, NULL, $token)
-                ON CONFLICT(key) DO UPDATE SET
-                    fingerprint = excluded.fingerprint, status = 0, created_at = excluded.created_at,
-                    expires_at = excluded.expires_at, status_code = NULL, headers = NULL, body = NULL, lock_token = excluded.lock_token
-                WHERE {_table}.expires_at <= $now
-                """;
-            insert.Parameters.AddWithValue("$key", key);
-            insert.Parameters.AddWithValue("$fp", fingerprint);
-            insert.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
-            insert.Parameters.AddWithValue("$exp", (now + lockTimeout).ToUnixTimeMilliseconds());
-            insert.Parameters.AddWithValue("$token", lockToken);
-            var changed = await insert.ExecuteNonQueryAsync(cancellationToken);
-            if (changed > 0)
+
+            async Task<int> ClaimAsync()
+            {
+                await using var insert = conn.CreateCommand();
+                insert.Transaction = tx;
+                insert.CommandText = $"""
+                    INSERT INTO {_table} (key, fingerprint, status, created_at, expires_at, status_code, headers, body, lock_token)
+                    VALUES ($key, $fp, 0, $now, $exp, NULL, NULL, NULL, $token)
+                    ON CONFLICT(key) DO UPDATE SET
+                        fingerprint = excluded.fingerprint, status = 0, created_at = excluded.created_at,
+                        expires_at = excluded.expires_at, status_code = NULL, headers = NULL, body = NULL, lock_token = excluded.lock_token
+                    WHERE {_table}.expires_at <= $now
+                    """;
+                insert.Parameters.AddWithValue("$key", key);
+                insert.Parameters.AddWithValue("$fp", fingerprint);
+                insert.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+                insert.Parameters.AddWithValue("$exp", (now + lockTimeout).ToUnixTimeMilliseconds());
+                insert.Parameters.AddWithValue("$token", lockToken);
+                return await insert.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            if (await ClaimAsync() > 0)
             {
                 await tx.CommitAsync(cancellationToken);
                 return new BeginResult(BeginOutcome.Started, null, lockToken);
@@ -106,8 +111,25 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
 
             var existing = await ReadAsync(conn, tx, key, cancellationToken)
                 ?? throw new InvalidOperationException($"Idempotency record '{key}' vanished during claim.");
+            if (existing.Corrupt)
+            {
+                // A damaged completed row can never be replayed, so it is treated as expired: removed and re-claimed in this transaction.
+                await using var delete = conn.CreateCommand();
+                delete.Transaction = tx;
+                delete.CommandText = $"DELETE FROM {_table} WHERE key = $key";
+                delete.Parameters.AddWithValue("$key", key);
+                await delete.ExecuteNonQueryAsync(cancellationToken);
+                if (await ClaimAsync() <= 0)
+                {
+                    throw new InvalidOperationException($"Idempotency record '{key}' could not be re-claimed after removing a corrupt row.");
+                }
+
+                await tx.CommitAsync(cancellationToken);
+                return new BeginResult(BeginOutcome.Started, null, lockToken);
+            }
+
             await tx.CommitAsync(cancellationToken);
-            return StoreLogic.Classify(existing, fingerprint);
+            return StoreLogic.Classify(existing.Record!, fingerprint);
         }, cancellationToken);
     }
 
@@ -156,7 +178,11 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
     /// <inheritdoc />
     public Task<IdempotencyRecord?> GetAsync(string key, CancellationToken cancellationToken = default)
     {
-        return WithConnectionAsync(conn => ReadAsync(conn, null, key, cancellationToken), cancellationToken);
+        return WithConnectionAsync(async conn =>
+        {
+            var result = await ReadAsync(conn, null, key, cancellationToken);
+            return result is { Corrupt: false } ? result.Record : null;
+        }, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -265,7 +291,10 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
         }
     }
 
-    private async Task<IdempotencyRecord?> ReadAsync(SqliteConnection conn, SqliteTransaction? tx, string key, CancellationToken cancellationToken)
+    /// <summary>Outcome of reading a row: a record, or <see cref="Corrupt"/> when a completed row cannot be rebuilt.</summary>
+    private sealed record ReadResult(IdempotencyRecord? Record, bool Corrupt);
+
+    private async Task<ReadResult?> ReadAsync(SqliteConnection conn, SqliteTransaction? tx, string key, CancellationToken cancellationToken)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -281,23 +310,46 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
         CachedResponse? response = null;
         if (status == IdempotencyStatus.Completed)
         {
-            var stored = JsonSerializer.Deserialize<Dictionary<string, string[]>>(reader.GetString(5));
-            var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (name, values) in stored ?? new Dictionary<string, string[]>())
+            response = TryReadCachedResponse(reader);
+            if (response is null)
             {
-                headers[name] = values;
+                return new ReadResult(null, Corrupt: true);
             }
-
-            var body = reader.IsDBNull(6) ? [] : (byte[])reader.GetValue(6);
-            response = new CachedResponse(reader.GetInt32(4), headers, body);
         }
 
-        return new IdempotencyRecord(
+        var record = new IdempotencyRecord(
             key,
             reader.GetString(0),
             status,
             DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
             DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3)),
             response);
+        return new ReadResult(record, Corrupt: false);
+    }
+
+    /// <summary>Rebuilds the cached response of a completed row, or returns null when its columns are NULL, not valid JSON, or not the expected types.</summary>
+    private static CachedResponse? TryReadCachedResponse(SqliteDataReader reader)
+    {
+        try
+        {
+            var stored = JsonSerializer.Deserialize<Dictionary<string, string[]>>(reader.GetString(5)) ?? new Dictionary<string, string[]>();
+            var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, values) in stored)
+            {
+                if (values is null)
+                {
+                    return null;
+                }
+
+                headers[name] = values;
+            }
+
+            var body = reader.IsDBNull(6) ? [] : (byte[])reader.GetValue(6);
+            return new CachedResponse(reader.GetInt32(4), headers, body);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidCastException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 }
