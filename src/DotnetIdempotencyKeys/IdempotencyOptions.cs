@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace DotnetIdempotencyKeys;
 
 /// <summary>
@@ -72,26 +74,62 @@ public sealed class IdempotencyOptions
     /// <summary>Gets or sets how often the background cleanup removes expired records. Zero disables it.</summary>
     public TimeSpan CleanupInterval { get; set; } = TimeSpan.FromMinutes(5);
 
+    private static readonly TimeSpan MaxDuration = TimeSpan.FromDays(3650);
+
+    // PeriodicTimer accepts 1 ms to uint.MaxValue - 1 ms (Timer.MaxSupportedTimeout).
+    private static readonly TimeSpan MinCleanupInterval = TimeSpan.FromMilliseconds(1);
+    private static readonly TimeSpan MaxCleanupInterval = TimeSpan.FromMilliseconds(4294967294);
+
     internal void Validate()
     {
-        if (string.IsNullOrWhiteSpace(HeaderName))
+        if (!IsHeaderToken(HeaderName))
         {
-            throw new InvalidOperationException("IdempotencyOptions.HeaderName must be set.");
+            throw InvalidHeaderName(nameof(HeaderName), HeaderName);
         }
 
-        if (Ttl <= TimeSpan.Zero || InFlightTimeout <= TimeSpan.Zero)
+        if (!IsHeaderToken(ReplayedHeaderName))
         {
-            throw new InvalidOperationException("IdempotencyOptions.Ttl and InFlightTimeout must be positive.");
+            throw InvalidHeaderName(nameof(ReplayedHeaderName), ReplayedHeaderName);
         }
 
-        if (MaxKeyLength <= 0 || MaxResponseBodyBytes < 0)
+        if (Ttl <= TimeSpan.Zero || Ttl > MaxDuration)
         {
-            throw new InvalidOperationException("IdempotencyOptions limits must not be negative.");
+            throw new InvalidOperationException(
+                $"IdempotencyOptions.Ttl must be greater than zero and at most {Format(MaxDuration)}, but was {Format(Ttl)}.");
         }
 
-        if (CleanupInterval < TimeSpan.Zero)
+        if (InFlightTimeout <= TimeSpan.Zero || InFlightTimeout > MaxDuration)
         {
-            throw new InvalidOperationException("IdempotencyOptions.CleanupInterval must not be negative.");
+            throw new InvalidOperationException(
+                $"IdempotencyOptions.InFlightTimeout must be greater than zero and at most {Format(MaxDuration)}, but was {Format(InFlightTimeout)}.");
+        }
+
+        if (MaxKeyLength < 1)
+        {
+            throw new InvalidOperationException(
+                $"IdempotencyOptions.MaxKeyLength must be at least 1, but was {MaxKeyLength.ToString(CultureInfo.InvariantCulture)}.");
+        }
+
+        if (MaxResponseBodyBytes < 0)
+        {
+            throw new InvalidOperationException(
+                $"IdempotencyOptions.MaxResponseBodyBytes must not be negative, but was {MaxResponseBodyBytes.ToString(CultureInfo.InvariantCulture)}.");
+        }
+
+        if (CleanupInterval != TimeSpan.Zero && (CleanupInterval < MinCleanupInterval || CleanupInterval > MaxCleanupInterval))
+        {
+            throw new InvalidOperationException(
+                $"IdempotencyOptions.CleanupInterval must be zero or between {Format(MinCleanupInterval)} and {Format(MaxCleanupInterval)}, but was {Format(CleanupInterval)}.");
+        }
+
+        if (Methods.Count == 0)
+        {
+            throw new InvalidOperationException("IdempotencyOptions.Methods must not be empty.");
+        }
+
+        if (Methods.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new InvalidOperationException("IdempotencyOptions.Methods must not contain empty names.");
         }
 
         if (!Enum.IsDefined(FingerprintMode))
@@ -104,4 +142,13 @@ public sealed class IdempotencyOptions
             throw new InvalidOperationException("IdempotencyOptions.FingerprintHeaders must not contain empty names.");
         }
     }
+
+    // RFC 7230 tchar: ALPHA / DIGIT / "!#$%&'*+-.^_`|~"
+    private static bool IsHeaderToken(string? value) =>
+        !string.IsNullOrEmpty(value) && value.All(c => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^_`|~".Contains(c));
+
+    private static InvalidOperationException InvalidHeaderName(string property, string? value) =>
+        new($"IdempotencyOptions.{property} must be a non-empty RFC 7230 token, but was {(value is null ? "null" : $"\"{value}\"")}.");
+
+    private static string Format(TimeSpan value) => value.ToString("c", CultureInfo.InvariantCulture);
 }
