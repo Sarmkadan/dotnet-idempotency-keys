@@ -25,6 +25,14 @@ app.MapPost("/orders", async (HttpRequest request, SideEffects effects, HttpResp
     return Results.Created($"/orders/{id}", new { id, echo = body });
 }).RequireIdempotency();
 
+app.MapPost("/echo", async (HttpRequest request, SideEffects effects) =>
+{
+    effects.Increment("echo");
+    using var buffer = new MemoryStream();
+    await request.Body.CopyToAsync(buffer);
+    return Results.Bytes(buffer.ToArray(), "application/octet-stream");
+}).RequireIdempotency();
+
 app.MapPost("/strict", (SideEffects effects) => Results.Ok(new { n = effects.Increment("strict") }))
     .RequireIdempotency(requireKey: true);
 
