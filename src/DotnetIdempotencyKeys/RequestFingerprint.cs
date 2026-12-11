@@ -25,6 +25,9 @@ public static class RequestFingerprint
 
     /// <summary>
     /// Fingerprints an HTTP request. The body is buffered and rewound so downstream handlers can still read it.
+    /// The path is <see cref="HttpRequest.PathBase"/> + <see cref="HttpRequest.Path"/> + query, so the same route
+    /// under different base paths gets different fingerprints. The body is hashed from the start of the stream,
+    /// even when an earlier middleware has already read it to the end.
     /// </summary>
     /// <param name="request">The request.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -46,8 +49,13 @@ public static class RequestFingerprint
     {
         ArgumentNullException.ThrowIfNull(request);
         request.EnableBuffering();
+        if (request.Body.CanSeek)
+        {
+            request.Body.Position = 0;
+        }
+
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendPrefix(hash, request.Method, request.Path.ToString() + request.QueryString.ToString());
+        AppendPrefix(hash, request.Method, request.PathBase.ToString() + request.Path.ToString() + request.QueryString.ToString());
         AppendHeaders(hash, request.Headers, headerNames);
 
         if (mode == FingerprintMode.CanonicalJson && IsJson(request.ContentType))
