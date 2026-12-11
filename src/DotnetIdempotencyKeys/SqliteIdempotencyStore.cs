@@ -9,6 +9,7 @@ namespace DotnetIdempotencyKeys;
 public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
 {
     private readonly string _connectionString;
+    private readonly string _tableName;
     private readonly string _table;
     private readonly string _index;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -30,6 +31,7 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
         }
 
         _connectionString = connectionString;
+        _tableName = tableName;
         // Quoted so that keywords (e.g. "order") and leading digits are valid identifiers; the character check above keeps quoting injection-safe.
         _table = $"\"{tableName}\"";
         _index = $"\"ix_{tableName}_expires_at\"";
@@ -52,26 +54,28 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
         ArgumentException.ThrowIfNullOrEmpty(fingerprint);
         return await WithConnectionAsync(async conn =>
         {
+            var lockToken = Guid.NewGuid().ToString("N");
             await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken);
             await using var insert = conn.CreateCommand();
             insert.Transaction = tx;
             insert.CommandText = $"""
-                INSERT INTO {_table} (key, fingerprint, status, created_at, expires_at, status_code, headers, body)
-                VALUES ($key, $fp, 0, $now, $exp, NULL, NULL, NULL)
+                INSERT INTO {_table} (key, fingerprint, status, created_at, expires_at, status_code, headers, body, lock_token)
+                VALUES ($key, $fp, 0, $now, $exp, NULL, NULL, NULL, $token)
                 ON CONFLICT(key) DO UPDATE SET
                     fingerprint = excluded.fingerprint, status = 0, created_at = excluded.created_at,
-                    expires_at = excluded.expires_at, status_code = NULL, headers = NULL, body = NULL
+                    expires_at = excluded.expires_at, status_code = NULL, headers = NULL, body = NULL, lock_token = excluded.lock_token
                 WHERE {_table}.expires_at <= $now
                 """;
             insert.Parameters.AddWithValue("$key", key);
             insert.Parameters.AddWithValue("$fp", fingerprint);
             insert.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
             insert.Parameters.AddWithValue("$exp", (now + lockTimeout).ToUnixTimeMilliseconds());
+            insert.Parameters.AddWithValue("$token", lockToken);
             var changed = await insert.ExecuteNonQueryAsync(cancellationToken);
             if (changed > 0)
             {
                 await tx.CommitAsync(cancellationToken);
-                return new BeginResult(BeginOutcome.Started, null);
+                return new BeginResult(BeginOutcome.Started, null, lockToken);
             }
 
             var existing = await ReadAsync(conn, tx, key, cancellationToken)
@@ -83,6 +87,10 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
 
     /// <inheritdoc />
     public Task CompleteAsync(string key, CachedResponse response, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+        => CompleteAsync(key, response, expiresAt, null, cancellationToken);
+
+    /// <inheritdoc />
+    public Task CompleteAsync(string key, CachedResponse response, DateTimeOffset expiresAt, string? lockToken, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(response);
         return WithConnectionAsync(async conn =>
@@ -90,9 +98,10 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = $"""
                 UPDATE {_table} SET status = 1, expires_at = $exp, status_code = $code, headers = $headers, body = $body
-                WHERE key = $key AND status = 0
+                WHERE key = $key AND status = 0{OwnerClause(lockToken)}
                 """;
             cmd.Parameters.AddWithValue("$key", key);
+            AddOwnerParameter(cmd, lockToken);
             cmd.Parameters.AddWithValue("$exp", expiresAt.ToUnixTimeMilliseconds());
             cmd.Parameters.AddWithValue("$code", response.StatusCode);
             cmd.Parameters.AddWithValue("$headers", JsonSerializer.Serialize(response.Headers));
@@ -103,12 +112,17 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
 
     /// <inheritdoc />
     public Task ReleaseAsync(string key, CancellationToken cancellationToken = default)
+        => ReleaseAsync(key, null, cancellationToken);
+
+    /// <inheritdoc />
+    public Task ReleaseAsync(string key, string? lockToken, CancellationToken cancellationToken = default)
     {
         return WithConnectionAsync(async conn =>
         {
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = $"DELETE FROM {_table} WHERE key = $key AND status = 0";
+            cmd.CommandText = $"DELETE FROM {_table} WHERE key = $key AND status = 0{OwnerClause(lockToken)}";
             cmd.Parameters.AddWithValue("$key", key);
+            AddOwnerParameter(cmd, lockToken);
             return await cmd.ExecuteNonQueryAsync(cancellationToken);
         }, cancellationToken);
     }
@@ -169,6 +183,16 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
         }
     }
 
+    private static string OwnerClause(string? lockToken) => lockToken is null ? string.Empty : " AND lock_token = $token";
+
+    private static void AddOwnerParameter(SqliteCommand cmd, string? lockToken)
+    {
+        if (lockToken is not null)
+        {
+            cmd.Parameters.AddWithValue("$token", lockToken);
+        }
+    }
+
     private async Task EnsureSchemaAsync(SqliteConnection conn, CancellationToken cancellationToken)
     {
         await using var cmd = conn.CreateCommand();
@@ -181,11 +205,23 @@ public sealed class SqliteIdempotencyStore : IIdempotencyStore, IDisposable
                 expires_at INTEGER NOT NULL,
                 status_code INTEGER NULL,
                 headers TEXT NULL,
-                body BLOB NULL
+                body BLOB NULL,
+                lock_token TEXT NULL
             );
             CREATE INDEX IF NOT EXISTS {_index} ON {_table} (expires_at);
             """;
         await cmd.ExecuteNonQueryAsync(cancellationToken);
+
+        // Databases created by earlier versions have no lock_token column.
+        await using var check = conn.CreateCommand();
+        check.CommandText = "SELECT COUNT(*) FROM pragma_table_info($table) WHERE name = 'lock_token'";
+        check.Parameters.AddWithValue("$table", _tableName);
+        if ((long)(await check.ExecuteScalarAsync(cancellationToken))! == 0)
+        {
+            await using var alter = conn.CreateCommand();
+            alter.CommandText = $"ALTER TABLE {_table} ADD COLUMN lock_token TEXT NULL";
+            await alter.ExecuteNonQueryAsync(cancellationToken);
+        }
     }
 
     private async Task<IdempotencyRecord?> ReadAsync(SqliteConnection conn, SqliteTransaction? tx, string key, CancellationToken cancellationToken)

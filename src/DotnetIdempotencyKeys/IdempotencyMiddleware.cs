@@ -109,12 +109,12 @@ public sealed partial class IdempotencyMiddleware
                 await ReplayAsync(context, begin.Existing!.Response!);
                 return;
             default:
-                await ExecuteAsync(context, key);
+                await ExecuteAsync(context, key, begin.LockToken);
                 return;
         }
     }
 
-    private async Task ExecuteAsync(HttpContext context, string key)
+    private async Task ExecuteAsync(HttpContext context, string key, string? lockToken)
     {
         var originalBody = context.Response.Body;
         using var capture = new CaptureStream(originalBody, _options.MaxResponseBodyBytes);
@@ -140,14 +140,14 @@ public sealed partial class IdempotencyMiddleware
             }
 
             var response = new CachedResponse(status, headers, capture.Captured);
-            completed = await TryCompleteAsync(key, response);
+            completed = await TryCompleteAsync(key, response, lockToken);
         }
         finally
         {
             context.Response.Body = originalBody;
             if (!completed)
             {
-                await TryReleaseAsync(key);
+                await TryReleaseAsync(key, lockToken);
             }
         }
     }
@@ -156,11 +156,11 @@ public sealed partial class IdempotencyMiddleware
     /// Stores the response. A store failure is logged rather than rethrown, because the response has already been
     /// written by then; the caller releases the key instead.
     /// </summary>
-    private async Task<bool> TryCompleteAsync(string key, CachedResponse response)
+    private async Task<bool> TryCompleteAsync(string key, CachedResponse response, string? lockToken)
     {
         try
         {
-            await _store.CompleteAsync(key, response, _time.GetUtcNow() + _options.Ttl, CancellationToken.None);
+            await _store.CompleteAsync(key, response, _time.GetUtcNow() + _options.Ttl, lockToken, CancellationToken.None);
             return true;
         }
         catch (Exception exception)
@@ -170,11 +170,11 @@ public sealed partial class IdempotencyMiddleware
         }
     }
 
-    private async Task TryReleaseAsync(string key)
+    private async Task TryReleaseAsync(string key, string? lockToken)
     {
         try
         {
-            await _store.ReleaseAsync(key, CancellationToken.None);
+            await _store.ReleaseAsync(key, lockToken, CancellationToken.None);
         }
         catch (Exception exception)
         {

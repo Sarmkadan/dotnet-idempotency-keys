@@ -19,7 +19,8 @@ public enum BeginOutcome
 /// <summary>Result of an attempt to claim an idempotency key.</summary>
 /// <param name="Outcome">What happened.</param>
 /// <param name="Existing">The existing record when the outcome is not <see cref="BeginOutcome.Started"/>.</param>
-public readonly record struct BeginResult(BeginOutcome Outcome, IdempotencyRecord? Existing);
+/// <param name="LockToken">Owner token of the new in-flight lock, set when the outcome is <see cref="BeginOutcome.Started"/>. Pass it to the token overloads of <see cref="IIdempotencyStore.CompleteAsync(string, CachedResponse, DateTimeOffset, string?, CancellationToken)"/> and <see cref="IIdempotencyStore.ReleaseAsync(string, string?, CancellationToken)"/>; <c>null</c> for stores that do not issue tokens.</param>
+public readonly record struct BeginResult(BeginOutcome Outcome, IdempotencyRecord? Existing, string? LockToken = null);
 
 /// <summary>Persists idempotency keys. Implementations must make <see cref="TryBeginAsync"/> atomic.</summary>
 public interface IIdempotencyStore
@@ -46,6 +47,28 @@ public interface IIdempotencyStore
     /// <param name="key">The idempotency key.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     Task ReleaseAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Marks an in-flight key as completed, but only if <paramref name="lockToken"/> still owns its lock. A stale token
+    /// (the lock expired and was taken over) is ignored and leaves the current record unchanged.
+    /// </summary>
+    /// <param name="key">The idempotency key.</param>
+    /// <param name="response">The response to cache.</param>
+    /// <param name="expiresAt">When the cached response expires.</param>
+    /// <param name="lockToken">The token from <see cref="BeginResult.LockToken"/>, or <c>null</c> to skip the ownership check.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task CompleteAsync(string key, CachedResponse response, DateTimeOffset expiresAt, string? lockToken, CancellationToken cancellationToken = default)
+        => CompleteAsync(key, response, expiresAt, cancellationToken);
+
+    /// <summary>
+    /// Removes an in-flight key, but only if <paramref name="lockToken"/> still owns its lock. A stale token is ignored, so a
+    /// request whose lock expired cannot delete the lock of the request that took it over.
+    /// </summary>
+    /// <param name="key">The idempotency key.</param>
+    /// <param name="lockToken">The token from <see cref="BeginResult.LockToken"/>, or <c>null</c> to skip the ownership check.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task ReleaseAsync(string key, string? lockToken, CancellationToken cancellationToken = default)
+        => ReleaseAsync(key, cancellationToken);
 
     /// <summary>Gets a record regardless of expiry, or <c>null</c>.</summary>
     /// <param name="key">The idempotency key.</param>

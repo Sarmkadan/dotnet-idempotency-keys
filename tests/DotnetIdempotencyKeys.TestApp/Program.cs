@@ -37,6 +37,18 @@ app.MapPost("/slow", async (SideEffects effects) =>
     return Results.Ok(new { n = effects.Increment("slow") });
 }).RequireIdempotency();
 
+app.MapPost("/held", async (SideEffects effects) =>
+{
+    var n = effects.Increment("held");
+    if (effects.Holds.TryDequeue(out var hold))
+    {
+        hold.Entered.SetResult();
+        await hold.Release.Task;
+    }
+
+    return Results.Ok(new { n });
+}).RequireIdempotency();
+
 app.MapPost("/throws", (SideEffects effects) =>
 {
     effects.Increment("throws");
